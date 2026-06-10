@@ -2,6 +2,8 @@ package br.com.argos.relatorios;
 
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.RequestHandler;
+import com.amazonaws.services.lambda.runtime.events.S3Event;
+import com.amazonaws.services.lambda.runtime.events.models.s3.S3EventNotification;
 import net.sf.jasperreports.engine.JRException;
 import net.sf.jasperreports.engine.JasperCompileManager;
 import net.sf.jasperreports.engine.JasperExportManager;
@@ -37,6 +39,7 @@ import software.amazon.awssdk.services.s3.model.S3Object;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -54,19 +57,17 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public class Main implements RequestHandler<Map<String, Object>, String> {
+public class GeraRelatoriosUnidade implements RequestHandler<S3Event, String> {
 
     private static final ZoneId ZONE = ZoneId.of("America/Sao_Paulo");
-
     private static final DateTimeFormatter DATA_BR = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final DateTimeFormatter HORA_BR = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final DateTimeFormatter DATA_ARQUIVO = DateTimeFormatter.ofPattern("dd-MM-yyyy");
@@ -76,6 +77,8 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
 
     private static final Pattern ALERTA_PATTERN = Pattern.compile("\\{([^}]+)}");
     private static final Pattern MAC_PATTERN = Pattern.compile("(?i)^[a-f0-9]{2}(:[a-f0-9]{2}){5}$");
+    private static final Pattern NOME_ALERTA_PATTERN = Pattern.compile("^(\\d{2}-\\d{2}-\\d{2})_(.+)\\.csv$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern TRIGGER_GERAL_PATTERN = Pattern.compile("^geral(?:_(.+))?$", Pattern.CASE_INSENSITIVE);
 
     private static volatile JasperReport compiledReport;
 
@@ -105,203 +108,113 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
     ) {
     }
 
-    public static void main(String[] args) {
-        System.out.println(executarGeracaoRelatoriosFimDoDia(null));
+    private record ParseLinhaResultado(
+            boolean isCabecalho,
+            String motivoIgnorado,
+            List<RegistroAlerta> registros
+    ) {
+        static ParseLinhaResultado cabecalho() {
+            return new ParseLinhaResultado(true, "", List.of());
+        }
+
+        static ParseLinhaResultado ignorada(String motivo) {
+            return new ParseLinhaResultado(false, motivo, List.of());
+        }
+
+        static ParseLinhaResultado registros(List<RegistroAlerta> registros) {
+            return new ParseLinhaResultado(false, "", registros);
+        }
     }
 
     @Override
-    public String handleRequest(Map<String, Object> event, Context context) {
-        return executarGeracaoRelatoriosFimDoDia(context);
-    }
+    public String handleRequest(S3Event event, Context context) {
+        if (event == null || event.getRecords() == null || event.getRecords().isEmpty()) {
+            log(context, "Evento S3 vazio.");
+            return "Nenhum evento S3 para processar.";
+        }
 
-    public static String executarGeracaoRelatoriosFimDoDia(Context context) {
+        S3EventNotification.S3EventNotificationRecord record = event.getRecords().get(0);
+        String bucketEvento = record.getS3().getBucket().getName();
+        String key = URLDecoder.decode(record.getS3().getObject().getKey(), StandardCharsets.UTF_8);
+
+        if (!key.startsWith("triggerRelatorio/")) {
+            log(context, "Objeto ignorado fora de triggerRelatorio/: " + key);
+            return "Ignorado: fora de triggerRelatorio/.";
+        }
+
+        String fileName = key.substring(key.lastIndexOf('/') + 1);
+        String baseName = removerExtensao(fileName);
+        Matcher triggerMatcher = TRIGGER_GERAL_PATTERN.matcher(baseName);
+
+        if (!triggerMatcher.matches()) {
+            log(context, "Objeto ignorado por nao ser trigger geral: " + fileName);
+            return "Ignorado: nao e trigger geral.";
+        }
+
+        String codigoUnidadeFiltro = triggerMatcher.group(1);
+        String bucketName = valorOuPadrao(envOpcional("AWS_BUCKET_ALERTS_NAME"), bucketEvento);
         LocalDate dataReferencia = LocalDate.now(ZONE);
-        String bucketName = env("AWS_BUCKET_ALERTS_NAME");
-
-        List<UnidadeCadastrada> unidades = buscarUnidadesComServidores();
 
         try (S3Client s3 = criarS3Client()) {
-            Map<String, List<RegistroAlerta>> alertasPorMac = carregarAlertasDoDiaPorMac(
-                    s3,
-                    bucketName,
-                    dataReferencia,
-                    context
-            );
+            List<UnidadeCadastrada> unidades = buscarUnidadesComServidores();
+            Map<String, List<RegistroAlerta>> alertasPorMac = carregarAlertasDoDiaPorMac(s3, bucketName, dataReferencia, context);
 
-            int relatoriosUnidade = 0;
-            int relatoriosServidor = 0;
-
-            for (UnidadeCadastrada unidade : unidades) {
-                if (unidade.servidores().isEmpty()) {
-                    continue;
+            if (codigoUnidadeFiltro == null || codigoUnidadeFiltro.isBlank()) {
+                List<RegistroAlerta> alertasGerais = new ArrayList<>();
+                for (UnidadeCadastrada unidade : unidades) {
+                    for (ServidorCadastrado servidor : unidade.servidores()) {
+                        alertasGerais.addAll(alertasPorMac.getOrDefault(normalizarMac(servidor.mac()), List.of()));
+                    }
                 }
 
-                gerarRelatorioGeralUnidade(s3, bucketName, unidade, alertasPorMac, dataReferencia);
-                relatoriosUnidade++;
+                String nomeArquivo = dataReferencia.format(DATA_ARQUIVO) + "_geral_diario.pdf";
+                String keyDestino = normalizarPrefixo(envOpcional("AWS_RELATORIOS_PREFIX"), "relatorios/") + nomeArquivo;
 
-                for (ServidorCadastrado servidor : unidade.servidores()) {
-                    gerarRelatorioServidor(s3, bucketName, servidor, alertasPorMac, dataReferencia);
-                    relatoriosServidor++;
-                }
+                gerarEEnviarPdf(
+                        s3,
+                        bucketName,
+                        "Relatorio Diario Geral",
+                        "Todas as unidades",
+                        alertasGerais,
+                        dataReferencia,
+                        keyDestino
+                );
+
+                String resumo = "Relatorio geral de todas as unidades gerado. Alertas processados: " + alertasGerais.size() + ".";
+                log(context, resumo);
+                return resumo;
             }
 
-            long totalAlertas = alertasPorMac.values()
-                    .stream()
-                    .mapToLong(List::size)
-                    .sum();
+            UnidadeCadastrada unidadeSelecionada = unidades.stream()
+                    .filter(unidade -> unidade.codigo().equalsIgnoreCase(codigoUnidadeFiltro))
+                    .findFirst()
+                    .orElseThrow(() -> new RuntimeException("Unidade nao encontrada para codigo: " + codigoUnidadeFiltro));
 
-            String resumo = String.format(
-                    "Relatorios gerados: %d por unidade, %d por servidor. Alertas processados: %d.",
-                    relatoriosUnidade,
-                    relatoriosServidor,
-                    totalAlertas
+            List<RegistroAlerta> alertasDaUnidade = new ArrayList<>();
+            for (ServidorCadastrado servidor : unidadeSelecionada.servidores()) {
+                alertasDaUnidade.addAll(alertasPorMac.getOrDefault(normalizarMac(servidor.mac()), List.of()));
+            }
+
+            String nomeArquivo = dataReferencia.format(DATA_ARQUIVO)
+                    + "_"
+                    + limparNomeArquivo(unidadeSelecionada.codigo())
+                    + "_diario.pdf";
+            String keyDestino = normalizarPrefixo(envOpcional("AWS_RELATORIOS_PREFIX"), "relatorios/") + nomeArquivo;
+
+            gerarEEnviarPdf(
+                    s3,
+                    bucketName,
+                    "Relatorio Diario Geral da Unidade",
+                    "Unidade: " + unidadeSelecionada.codigo() + " - " + unidadeSelecionada.cidade(),
+                    alertasDaUnidade,
+                    dataReferencia,
+                    keyDestino
             );
+
+            String resumo = "Relatorio da unidade " + unidadeSelecionada.codigo() + " gerado. Alertas processados: " + alertasDaUnidade.size() + ".";
             log(context, resumo);
             return resumo;
         }
-    }
-
-    private static void gerarRelatorioGeralUnidade(
-            S3Client s3,
-            String bucketName,
-            UnidadeCadastrada unidade,
-            Map<String, List<RegistroAlerta>> alertasPorMac,
-            LocalDate dataReferencia
-    ) {
-        Objects.requireNonNull(unidade, "unidade nao pode ser nula");
-
-        List<RegistroAlerta> alertasDaUnidade = new ArrayList<>();
-        for (ServidorCadastrado servidor : unidade.servidores()) {
-            alertasDaUnidade.addAll(alertasPorMac.getOrDefault(normalizarMac(servidor.mac()), List.of()));
-        }
-
-        String nomeArquivo = dataReferencia.format(DATA_ARQUIVO)
-                + "_"
-                + limparNomeArquivo(unidade.codigo())
-                + "_diario.pdf";
-
-        String keyDestino = normalizarPrefixo(envOpcional("AWS_RELATORIOS_PREFIX"), "relatorios/") + nomeArquivo;
-
-        gerarEEnviarPdf(
-                s3,
-                bucketName,
-                "Relatorio Diario Geral da Unidade",
-                "Unidade: " + unidade.codigo() + " - " + unidade.cidade(),
-                alertasDaUnidade,
-                dataReferencia,
-                keyDestino
-        );
-    }
-
-    private static void gerarRelatorioServidor(
-            S3Client s3,
-            String bucketName,
-            ServidorCadastrado servidor,
-            Map<String, List<RegistroAlerta>> alertasPorMac,
-            LocalDate dataReferencia
-    ) {
-        Objects.requireNonNull(servidor, "servidor nao pode ser nulo");
-
-        String macArquivo = limparNomeArquivo(servidor.mac());
-        String nomeArquivo = dataReferencia.format(DATA_ARQUIVO) + "_" + macArquivo + ".pdf";
-        String keyDestino = normalizarPrefixo(envOpcional("AWS_RELATORIOS_PREFIX"), "relatorios/") + nomeArquivo;
-
-        gerarEEnviarPdf(
-                s3,
-                bucketName,
-                "Relatorio Diario do Servidor",
-                "Servidor: " + servidor.alias() + " (" + servidor.mac() + ") | Unidade: " + servidor.codigoUnidade(),
-                alertasPorMac.getOrDefault(normalizarMac(servidor.mac()), List.of()),
-                dataReferencia,
-                keyDestino
-        );
-    }
-
-    private static void gerarEEnviarPdf(
-            S3Client s3,
-            String bucketName,
-            String titulo,
-            String escopo,
-            List<RegistroAlerta> alertas,
-            LocalDate dataReferencia,
-            String keyDestino
-    ) {
-        Path temporario = null;
-
-        try {
-            List<Map<String, ?>> linhas = montarLinhasRelatorio(alertas, dataReferencia);
-
-            long total = linhas.size();
-            long hardware = contarPorTipo(linhas, "HARDWARE|CPU|RAM|DISCO|REDE|MEMORIA|MEMORIA|PROCESSADOR|PROCESSOS");
-            long cyber = contarPorTipo(linhas, "MALWARE|DDOS|RANSOMWARE|CYBER|SEGURANCA|INVASAO|ATAQUE");
-            String destaque = componenteDestaque(linhas);
-
-            Map<String, Object> parametros = new HashMap<>();
-            parametros.put("TITULO", titulo);
-            parametros.put("ESCOPO", escopo);
-            parametros.put("PERIODO", dataReferencia.format(DATA_BR));
-            parametros.put("GERADO_EM", LocalDateTime.now(ZONE).format(DATA_HORA_BR));
-            parametros.put("TOTAL", String.valueOf(total));
-            parametros.put("HARDWARE", String.valueOf(hardware));
-            parametros.put("CYBER", String.valueOf(cyber));
-            parametros.put("DESTAQUE", destaque);
-
-            JasperPrint print = JasperFillManager.fillReport(
-                    getCompiledReport(),
-                    parametros,
-                    new JRMapCollectionDataSource(linhas)
-            );
-
-            temporario = Files.createTempFile("relatorio-argos-", ".pdf");
-            JasperExportManager.exportReportToPdfFile(print, temporario.toString());
-
-            s3.putObject(
-                    PutObjectRequest.builder()
-                            .bucket(bucketName)
-                            .key(keyDestino)
-                            .contentType("application/pdf")
-                            .build(),
-                    RequestBody.fromFile(temporario)
-            );
-        } catch (Exception e) {
-            throw new RuntimeException("Erro ao gerar ou enviar relatorio para " + keyDestino, e);
-        } finally {
-            if (temporario != null) {
-                try {
-                    Files.deleteIfExists(temporario);
-                } catch (Exception ignored) {
-                }
-            }
-        }
-    }
-
-    private static List<Map<String, ?>> montarLinhasRelatorio(
-            List<RegistroAlerta> alertas,
-            LocalDate dataReferencia
-    ) {
-        List<Map<String, ?>> linhas = new ArrayList<>();
-
-        for (RegistroAlerta alerta : alertas) {
-            if (!dataReferencia.equals(alerta.dataHora().toLocalDate())) {
-                continue;
-            }
-
-            Map<String, Object> item = new HashMap<>();
-            item.put("data", alerta.dataHora().toLocalDate().format(DATA_BR));
-            item.put("hora", alerta.dataHora().toLocalTime().format(HORA_BR));
-            item.put("mac", alerta.mac());
-            item.put("componente", alerta.componente());
-            item.put("mensagem", alerta.mensagem());
-
-            linhas.add(item);
-        }
-
-        linhas.sort(Comparator.comparing(
-                linha -> linha.get("data") + " " + linha.get("hora"),
-                Comparator.reverseOrder()
-        ));
-
-        return linhas;
     }
 
     private static Map<String, List<RegistroAlerta>> carregarAlertasDoDiaPorMac(
@@ -312,23 +225,20 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
     ) {
         String prefixoAlertas = normalizarPrefixo(envOpcional("AWS_ALERTAS_PREFIX"), "logAlertas/");
         String prefixoDoDia = prefixoAlertas + dataReferencia.format(DATA_CHAVE_ALERTA) + "_";
-        List<String> chaves = listarChaves(s3, bucketName, prefixoDoDia);
-
+        List<S3Object> chaves = listarObjetos(s3, bucketName, prefixoDoDia);
         Map<String, List<RegistroAlerta>> alertasPorMac = new HashMap<>();
         List<String> arquivosComErro = new ArrayList<>();
 
-        for (String chave : chaves) {
-            String macDaChave = extrairMacDaChave(chave, dataReferencia);
+        for (S3Object objeto : chaves) {
+            String chave = objeto.key();
+            String macDaChave = extrairMacDaChave(chave).orElse("");
 
             if (macDaChave.isBlank()) {
                 log(context, "Arquivo ignorado por nome invalido: " + chave);
                 continue;
             }
 
-            try (var inputStream = s3.getObject(GetObjectRequest.builder()
-                    .bucket(bucketName)
-                    .key(chave)
-                    .build());
+            try (var inputStream = s3.getObject(GetObjectRequest.builder().bucket(bucketName).key(chave).build());
                  var reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
 
                 String linha;
@@ -365,26 +275,8 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         return alertasPorMac;
     }
 
-    private record ParseLinhaResultado(
-            boolean isCabecalho,
-            String motivoIgnorado,
-            List<RegistroAlerta> registros
-    ) {
-        static ParseLinhaResultado cabecalho() {
-            return new ParseLinhaResultado(true, "", List.of());
-        }
-
-        static ParseLinhaResultado ignorada(String motivo) {
-            return new ParseLinhaResultado(false, motivo, List.of());
-        }
-
-        static ParseLinhaResultado registros(List<RegistroAlerta> registros) {
-            return new ParseLinhaResultado(false, "", registros);
-        }
-    }
-
-    private static List<String> listarChaves(S3Client s3, String bucketName, String prefixo) {
-        List<String> chaves = new ArrayList<>();
+    private static List<S3Object> listarObjetos(S3Client s3, String bucketName, String prefixo) {
+        List<S3Object> objetos = new ArrayList<>();
         String continuationToken = null;
 
         do {
@@ -398,14 +290,96 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
             for (S3Object objeto : response.contents()) {
                 String key = objeto.key();
                 if (key != null && key.toLowerCase().endsWith(".csv")) {
-                    chaves.add(key);
+                    objetos.add(objeto);
                 }
             }
 
             continuationToken = response.nextContinuationToken();
         } while (continuationToken != null);
 
-        return chaves;
+        return objetos;
+    }
+
+    private static void gerarEEnviarPdf(
+            S3Client s3,
+            String bucketName,
+            String titulo,
+            String escopo,
+            List<RegistroAlerta> alertas,
+            LocalDate dataReferencia,
+            String keyDestino
+    ) {
+        Path temporario = null;
+
+        try {
+            List<Map<String, ?>> linhas = montarLinhasRelatorio(alertas, dataReferencia);
+            long total = linhas.size();
+            long hardware = contarPorTipo(linhas, "HARDWARE|CPU|RAM|DISCO|REDE|MEMORIA|PROCESSADOR|PROCESSOS");
+            long cyber = contarPorTipo(linhas, "MALWARE|DDOS|RANSOMWARE|CYBER|SEGURANCA|INVASAO|ATAQUE");
+            String destaque = componenteDestaque(linhas);
+
+            Map<String, Object> parametros = new HashMap<>();
+            parametros.put("TITULO", titulo);
+            parametros.put("ESCOPO", escopo);
+            parametros.put("PERIODO", dataReferencia.format(DATA_BR));
+            parametros.put("GERADO_EM", LocalDateTime.now(ZONE).format(DATA_HORA_BR));
+            parametros.put("TOTAL", String.valueOf(total));
+            parametros.put("HARDWARE", String.valueOf(hardware));
+            parametros.put("CYBER", String.valueOf(cyber));
+            parametros.put("DESTAQUE", destaque);
+
+            JasperPrint print = JasperFillManager.fillReport(
+                    getCompiledReport(),
+                    parametros,
+                    new JRMapCollectionDataSource(linhas)
+            );
+
+            temporario = Files.createTempFile("relatorio-unidade-", ".pdf");
+            JasperExportManager.exportReportToPdfFile(print, temporario.toString());
+
+            s3.putObject(
+                    PutObjectRequest.builder()
+                            .bucket(bucketName)
+                            .key(keyDestino)
+                            .contentType("application/pdf")
+                            .build(),
+                    RequestBody.fromFile(temporario)
+            );
+        } catch (Exception e) {
+            throw new RuntimeException("Erro ao gerar ou enviar relatorio para " + keyDestino, e);
+        } finally {
+            if (temporario != null) {
+                try {
+                    Files.deleteIfExists(temporario);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static List<Map<String, ?>> montarLinhasRelatorio(List<RegistroAlerta> alertas, LocalDate dataReferencia) {
+        List<Map<String, ?>> linhas = new ArrayList<>();
+
+        for (RegistroAlerta alerta : alertas) {
+            if (!dataReferencia.equals(alerta.dataHora().toLocalDate())) {
+                continue;
+            }
+
+            Map<String, Object> item = new HashMap<>();
+            item.put("data", alerta.dataHora().toLocalDate().format(DATA_BR));
+            item.put("hora", alerta.dataHora().toLocalTime().format(HORA_BR));
+            item.put("mac", alerta.mac());
+            item.put("componente", alerta.componente());
+            item.put("mensagem", alerta.mensagem());
+            linhas.add(item);
+        }
+
+        linhas.sort(Comparator.comparing(
+                linha -> linha.get("data") + " " + linha.get("hora"),
+                Comparator.reverseOrder()
+        ));
+
+        return linhas;
     }
 
     private static ParseLinhaResultado parseLinhaCsvAlertas(String linhaCsv, String macDaChave) {
@@ -439,11 +413,9 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         while (matcher.find()) {
             String conteudo = matcher.group(1).trim();
             int separador = conteudo.indexOf(":");
-
             String componente = separador >= 0
                     ? normalizarTextoComparacao(limparTexto(conteudo.substring(0, separador)))
                     : "GERAL";
-
             String mensagem = separador >= 0
                     ? limparTexto(conteudo.substring(separador + 1))
                     : limparTexto(conteudo);
@@ -453,11 +425,9 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
             }
         }
 
-        if (registros.isEmpty()) {
-            return ParseLinhaResultado.ignorada("nenhuma mensagem de alerta encontrada");
-        }
-
-        return ParseLinhaResultado.registros(registros);
+        return registros.isEmpty()
+                ? ParseLinhaResultado.ignorada("nenhuma mensagem de alerta encontrada")
+                : ParseLinhaResultado.registros(registros);
     }
 
     private static boolean ehCabecalho(String[] partes) {
@@ -467,17 +437,21 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
                 && (segundaColuna.contains("MAC") || segundaColuna.contains("MACADRESS"));
     }
 
-    private static String extrairMacDaChave(String chave, LocalDate dataReferencia) {
-        int lastSlash = chave.lastIndexOf('/');
-        String nomeArquivo = lastSlash >= 0 ? chave.substring(lastSlash + 1) : chave;
-        String inicioEsperado = dataReferencia.format(DATA_CHAVE_ALERTA) + "_";
+    private static Optional<String> extrairMacDaChave(String chave) {
+        String nomeArquivo = chave.substring(chave.lastIndexOf('/') + 1);
+        Matcher matcher = NOME_ALERTA_PATTERN.matcher(nomeArquivo);
 
-        if (!nomeArquivo.startsWith(inicioEsperado) || !nomeArquivo.toLowerCase().endsWith(".csv")) {
-            return "";
+        if (!matcher.matches()) {
+            return Optional.empty();
         }
 
-        String mac = nomeArquivo.substring(inicioEsperado.length(), nomeArquivo.length() - ".csv".length());
-        return MAC_PATTERN.matcher(mac).matches() ? mac : "";
+        String mac = matcher.group(2).replace('_', ':').toLowerCase();
+        return MAC_PATTERN.matcher(mac).matches() ? Optional.of(mac) : Optional.empty();
+    }
+
+    private static String removerExtensao(String nome) {
+        int ponto = nome.lastIndexOf('.');
+        return ponto > 0 ? nome.substring(0, ponto) : nome;
     }
 
     private static List<UnidadeCadastrada> buscarUnidadesComServidores() {
@@ -512,17 +486,17 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
                 """
         );
 
-        SQLException ultimoErroSql = null;
+        SQLException ultimoErro = null;
 
         for (String query : queries) {
             try {
                 return executarBuscaUnidades(query);
             } catch (SQLException e) {
-                ultimoErroSql = e;
+                ultimoErro = e;
             }
         }
 
-        throw new RuntimeException("Erro ao buscar servidores cadastrados no banco", ultimoErroSql);
+        throw new RuntimeException("Erro ao buscar servidores cadastrados no banco", ultimoErro);
     }
 
     private static List<UnidadeCadastrada> executarBuscaUnidades(String query) throws SQLException {
@@ -542,16 +516,15 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
                         id -> new UnidadeCadastrada(id, codigo, cidade, new ArrayList<>())
                 );
 
-                ServidorCadastrado servidor = new ServidorCadastrado(
-                        rs.getInt("id_servidor"),
-                        valorOuPadrao(rs.getString("alias"), "Servidor " + rs.getInt("id_servidor")),
+                int idServidor = rs.getInt("id_servidor");
+                unidade.servidores().add(new ServidorCadastrado(
+                        idServidor,
+                        valorOuPadrao(rs.getString("alias"), "Servidor " + idServidor),
                         rs.getString("endereco_mac"),
                         idUnidade,
                         codigo,
                         cidade
-                );
-
-                unidade.servidores().add(servidor);
+                ));
             }
         }
 
@@ -568,23 +541,17 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
     }
 
     private static S3Client criarS3Client() {
-        String awsRegion = env("AWS_REGION");
+        String region = env("AWS_REGION");
         String accessKey = envOpcional("AWS_ACCESS_KEY_ID");
         String secretKey = envOpcional("AWS_SECRET_ACCESS_KEY");
         String sessionToken = envOpcional("AWS_SESSION_TOKEN");
 
-        S3ClientBuilder builder = S3Client.builder()
-                .region(Region.of(awsRegion));
+        S3ClientBuilder builder = S3Client.builder().region(Region.of(region));
 
         if (accessKey != null && !accessKey.isBlank() && secretKey != null && !secretKey.isBlank()) {
-            AwsCredentials credentials;
-
-            if (sessionToken != null && !sessionToken.isBlank()) {
-                credentials = AwsSessionCredentials.create(accessKey, secretKey, sessionToken);
-            } else {
-                credentials = AwsBasicCredentials.create(accessKey, secretKey);
-            }
-
+            AwsCredentials credentials = sessionToken != null && !sessionToken.isBlank()
+                    ? AwsSessionCredentials.create(accessKey, secretKey, sessionToken)
+                    : AwsBasicCredentials.create(accessKey, secretKey);
             builder.credentialsProvider(StaticCredentialsProvider.create(credentials));
         }
 
@@ -595,7 +562,7 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         JasperReport report = compiledReport;
 
         if (report == null) {
-            synchronized (Main.class) {
+            synchronized (GeraRelatoriosUnidade.class) {
                 report = compiledReport;
 
                 if (report == null) {
@@ -612,13 +579,12 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         try {
             return JasperCompileManager.compileReport(criarDesign());
         } catch (JRException e) {
-            throw new RuntimeException("Erro ao compilar o template do relatorio", e);
+            throw new RuntimeException("Erro ao compilar template", e);
         }
     }
 
     private static JasperDesign criarDesign() throws JRException {
         JasperDesign design = new JasperDesign();
-
         design.setName("relatorio_argos_alertas");
         design.setPageWidth(595);
         design.setPageHeight(842);
@@ -629,16 +595,7 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         design.setColumnWidth(525);
         design.setWhenNoDataType(WhenNoDataTypeEnum.ALL_SECTIONS_NO_DETAIL);
 
-        for (String nome : List.of(
-                "TITULO",
-                "ESCOPO",
-                "PERIODO",
-                "GERADO_EM",
-                "TOTAL",
-                "HARDWARE",
-                "CYBER",
-                "DESTAQUE"
-        )) {
+        for (String nome : List.of("TITULO", "ESCOPO", "PERIODO", "GERADO_EM", "TOTAL", "HARDWARE", "CYBER", "DESTAQUE")) {
             JRDesignParameter parametro = new JRDesignParameter();
             parametro.setName(nome);
             parametro.setValueClass(String.class);
@@ -669,19 +626,14 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
 
         JRDesignBand resumo = new JRDesignBand();
         resumo.setHeight(54);
-
         resumo.addElement(texto("Total", 0, 6, 120, 14, 9, true));
         resumo.addElement(campo("$P{TOTAL}", 0, 22, 120, 18, 13, true));
-
         resumo.addElement(texto("Hardware", 135, 6, 120, 14, 9, true));
         resumo.addElement(campo("$P{HARDWARE}", 135, 22, 120, 18, 13, true));
-
         resumo.addElement(texto("Cyber", 270, 6, 120, 14, 9, true));
         resumo.addElement(campo("$P{CYBER}", 270, 22, 120, 18, 13, true));
-
         resumo.addElement(texto("Destaque", 405, 6, 120, 14, 9, true));
         resumo.addElement(campo("$P{DESTAQUE}", 405, 22, 120, 18, 11, true));
-
         design.setPageHeader(resumo);
 
         JRDesignBand cabecalho = new JRDesignBand();
@@ -721,17 +673,8 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         return design;
     }
 
-    private static JRDesignStaticText texto(
-            String valor,
-            int x,
-            int y,
-            int largura,
-            int altura,
-            int fonte,
-            boolean negrito
-    ) {
+    private static JRDesignStaticText texto(String valor, int x, int y, int largura, int altura, int fonte, boolean negrito) {
         JRDesignStaticText texto = new JRDesignStaticText();
-
         texto.setText(valor);
         texto.setX(x);
         texto.setY(y);
@@ -740,21 +683,11 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         texto.setFontSize((float) fonte);
         texto.setBold(negrito);
         texto.setVerticalTextAlign(VerticalTextAlignEnum.MIDDLE);
-
         return texto;
     }
 
-    private static JRDesignTextField campo(
-            String expressao,
-            int x,
-            int y,
-            int largura,
-            int altura,
-            int fonte,
-            boolean negrito
-    ) {
+    private static JRDesignTextField campo(String expressao, int x, int y, int largura, int altura, int fonte, boolean negrito) {
         JRDesignTextField campo = new JRDesignTextField();
-
         campo.setX(x);
         campo.setY(y);
         campo.setWidth(largura);
@@ -763,29 +696,20 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
         campo.setBold(negrito);
         campo.setTextAdjust(TextAdjustEnum.STRETCH_HEIGHT);
         campo.setVerticalTextAlign(VerticalTextAlignEnum.MIDDLE);
-
         JRDesignExpression expression = new JRDesignExpression();
         expression.setText(expressao);
         campo.setExpression(expression);
-
         return campo;
     }
 
     private static LocalDateTime parseDataHora(String valor) {
         try {
-            String texto = valor.trim()
-                    .replaceAll("^\\[", "")
-                    .replaceAll("]$", "")
-                    .trim();
+            String texto = valor.trim().replaceAll("^\\[", "").replaceAll("]$", "").trim();
 
             if (texto.matches("^\\d{2}/\\d{2}/\\d{4}.*")) {
                 String[] partes = texto.split("\\s+");
-
                 LocalDate data = LocalDate.parse(partes[0], DATA_BR);
-                LocalTime hora = partes.length > 1
-                        ? LocalTime.parse(partes[1], HORA_BR)
-                        : LocalTime.MIDNIGHT;
-
+                LocalTime hora = partes.length > 1 ? LocalTime.parse(partes[1], HORA_BR) : LocalTime.MIDNIGHT;
                 return LocalDateTime.of(data, hora);
             }
 
@@ -826,11 +750,9 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
 
     private static String env(String nome) {
         String valor = envOpcional(nome);
-
         if (valor == null || valor.isBlank()) {
             throw new IllegalArgumentException("Variavel nao configurada: " + nome);
         }
-
         return valor;
     }
 
@@ -841,11 +763,9 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
 
     private static String normalizarPrefixo(String valor, String padrao) {
         String prefixo = valorOuPadrao(valor, padrao).trim();
-
         if (prefixo.isBlank()) {
             prefixo = padrao;
         }
-
         return prefixo.endsWith("/") ? prefixo : prefixo + "/";
     }
 
@@ -871,10 +791,10 @@ public class Main implements RequestHandler<Map<String, Object>, String> {
     }
 
     private static String normalizarTextoComparacao(String valor) {
-        String texto = Normalizer.normalize(Objects.toString(valor, ""), Normalizer.Form.NFD)
-                .replaceAll("\\p{M}", "");
-
-        return texto.trim().toUpperCase();
+        return Normalizer.normalize(Objects.toString(valor, ""), Normalizer.Form.NFD)
+                .replaceAll("\\p{M}", "")
+                .trim()
+                .toUpperCase();
     }
 
     private static String valorOuPadrao(String valor, String padrao) {
